@@ -1,9 +1,9 @@
-"""Baut hochkant.ico aus icon.svg und icon-klein.svg (bis 24 px). Aufruf: python bau_ico.py <render_png.py>"""
+"""Builds hochkant.ico from icon.svg and icon-small.svg (up to 24 px). Usage: python bau_ico.py <render_png.py>"""
 import subprocess, sys, struct, pathlib
 from concurrent.futures import ThreadPoolExecutor
 from PIL import Image
 def dib(p, s):
-    """Klassisches 32-Bit-BMP, weil GDI+ kleine PNG-Bilder in ICO-Dateien als Rauschen zeichnet."""
+    """Classic 32-bit BMP, because GDI+ renders small PNG frames in ICO files as noise."""
     im = Image.open(p).convert("RGBA"); px = im.transpose(Image.FLIP_TOP_BOTTOM).tobytes("raw", "BGRA")
     row = (s + 31) // 32 * 4; a = im.getchannel("A").load(); mask = b""
     for y in range(s - 1, -1, -1):
@@ -13,7 +13,7 @@ def dib(p, s):
 out = pathlib.Path("png"); out.mkdir(exist_ok=True)
 def frame(s):
     p = out / f"{s}.png"
-    subprocess.run([sys.executable, sys.argv[1], "icon-klein.svg" if s <= 24 else "icon.svg", "-o", str(p), "--size", str(s)],
+    subprocess.run([sys.executable, sys.argv[1], "icon-small.svg" if s <= 24 else "icon.svg", "-o", str(p), "--size", str(s)],
                    check=True, stdout=subprocess.DEVNULL)
     d = p.read_bytes(); assert struct.unpack(">II", d[16:24]) == (s, s)
     return s, (d if s >= 128 else dib(p, s))
@@ -22,4 +22,4 @@ off = 6 + 16 * len(frames); head = struct.pack("<HHH", 0, 1, len(frames)); body 
 for s, d in frames:
     head += struct.pack("<BBBBHHII", s % 256, s % 256, 0, 0, 1, 32, len(d), off + len(body)); body += d
 pathlib.Path("hochkant.ico").write_bytes(head + body)
-print("Groessen:", [s for s, _ in frames])
+print("Sizes:", [s for s, _ in frames])

@@ -4,16 +4,16 @@ using static Hochkant.Native;
 namespace Hochkant;
 
 /// <summary>
-/// Verwaltet alle normalen Fenster auf dem Hochkant-Bildschirm.
-/// Multi: bis zu zwei oder drei untereinander, seitenweise. Single: eines maximiert.
-/// Nicht gezeigte Programme bleiben offen und liegen verdeckt hinter den gezeigten.
+/// Manages all regular windows on the portrait monitor.
+/// Multi: up to two or three stacked, page by page. Single: one maximized.
+/// Programs that are not shown stay open, covered by the ones that are.
 /// </summary>
 sealed class Manager : IDisposable
 {
-    const int GraceMs = 450;      // so lange zählen Änderungen nach eigenem Umbau nicht als Nutzeraktion
-    const int MaxRetries = 3;     // danach akzeptieren, dass ein Programm die Größe verweigert
-    const int SettleMs = 3000;    // Wartezeit, bis Windows nach Standby oder Drehen die Fenster zurückgelegt hat
-    const int EdgeTolerance = 8;  // Pixel, ab denen eine Kante als gezogen gilt
+    const int GraceMs = 450;      // changes this soon after our own layout do not count as user actions
+    const int MaxRetries = 3;     // then accept that a program refuses the size
+    const int SettleMs = 3000;    // time for Windows to restore windows after standby or rotation
+    const int EdgeTolerance = 8;  // pixels an edge must travel to count as dragged
     const uint OrderOnly = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
 
     readonly string only, logFile;
@@ -21,19 +21,21 @@ sealed class Manager : IDisposable
     readonly List<IntPtr> hooks = new();
     readonly WinEventProc proc;
     readonly System.Windows.Forms.Timer poll = new() { Interval = 500 }, soon = new() { Interval = 40 };
-    readonly Overlay left, right, multiButton, countButton;
-    static readonly string settings = Path.Combine(AppContext.BaseDirectory, "fenster-pro-seite.txt");
-    int perPage = 3;              // 2 oder 3
-    // Trennlinien als Anteil der Höhe, je Anzahl Fenster auf der Seite
+    readonly Overlay left, right, multiButton, countButton, orderButton;
+    readonly OrderList orderList;
+    static readonly string settings = Path.Combine(AppContext.BaseDirectory, "windows-per-page.txt");
+    int perPage = 3;              // 2 or 3
+    // Dividers as a share of the height, by number of windows on the page
     readonly Dictionary<int, double[]> splits = new() { [1] = new[] { 0d, 1 }, [2] = new[] { 0d, .5, 1 }, [3] = new[] { 0d, 1 / 3d, 2 / 3d, 1 } };
 
     IntPtr monitor, current, moving, lastFg;
     Rectangle full, work;
+    Point listAnchor;
     float scale = 1;
     bool single, started, paused, busy;
-    int start;                    // Index des obersten gezeigten Programms in der Multi-Ansicht
+    int start;                    // index of the topmost program shown in multi view
     int retries, lastIndex;
-    long multiSince, quietUntil, settleUntil, buttonUpSince;
+    long multiSince, listSince, quietUntil, settleUntil, buttonUpSince;
     List<IntPtr> applied = new();
     bool appliedSingle;
     Rectangle appliedWork;
@@ -42,10 +44,12 @@ sealed class Manager : IDisposable
     {
         this.only = only;
         this.logFile = logFile;
-        left = new Overlay(Glyph.Left, "Hochkant zurück", () => Step(-1));
-        right = new Overlay(Glyph.Right, "Hochkant weiter", () => Step(1));
-        multiButton = new Overlay(Glyph.Multi, "Hochkant Multi-Ansicht", ShowMulti);
-        countButton = new Overlay(Glyph.Multi, "Hochkant 2 oder 3 Fenster", ToggleCount);
+        left = new Overlay(Glyph.Left, "Hochkant previous", () => Step(-1));
+        right = new Overlay(Glyph.Right, "Hochkant next", () => Step(1));
+        multiButton = new Overlay(Glyph.Multi, "Hochkant multi view", ShowMulti);
+        countButton = new Overlay(Glyph.Multi, "Hochkant 2 or 3 windows", ToggleCount);
+        orderButton = new Overlay(Glyph.Order, "Hochkant order", ToggleOrderList);
+        orderList = new OrderList(Swap, Move);
         if (only == null && File.Exists(settings) && File.ReadAllText(settings).Trim() == "2") perPage = 2;
         proc = OnEvent;
         foreach (var (first, last) in new[]
@@ -74,10 +78,10 @@ sealed class Manager : IDisposable
     {
         poll.Dispose(); soon.Dispose();
         foreach (var h in hooks) UnhookWinEvent(h);
-        left.Dispose(); right.Dispose(); multiButton.Dispose(); countButton.Dispose();
+        left.Dispose(); right.Dispose(); multiButton.Dispose(); countButton.Dispose(); orderButton.Dispose(); orderList.Dispose();
     }
 
-    // ---- Ereignisse ----
+    // ---- Events ----
 
     void OnEvent(IntPtr hook, uint ev, IntPtr h, int idObject, int idChild, uint thread, uint time)
     {
@@ -88,11 +92,11 @@ sealed class Manager : IDisposable
         if (!soon.Enabled) soon.Start();
     }
 
-    /// <summary>Fenster wurde losgelassen: aufnehmen, umsortieren, Trennlinie ändern oder abgeben.</summary>
+    /// <summary>A window was dropped: take it in, reorder it, move a divider or let it go.</summary>
     void Dropped(IntPtr h)
     {
         if (monitor == 0) return;
-        if (!OnMonitor(h)) { if (order.Remove(h)) Log(() => "raus " + Title(h)); Tick(); return; }
+        if (!OnMonitor(h)) { if (order.Remove(h)) Log(() => "left " + Title(h)); Tick(); return; }
         if (!order.Contains(h) && !Eligible(h)) return;
 
         if (!single && !IsZoomed(h))
@@ -102,7 +106,7 @@ sealed class Manager : IDisposable
             bool shown = slot >= 0 && !appliedSingle;
             var want = shown ? Slot(slot, applied.Count) : default;
             bool top = Math.Abs(f.Top - want.Top) > EdgeTolerance, bottom = Math.Abs(f.Bottom - want.Bottom) > EdgeTolerance;
-            // Bleibt eine Kante stehen, wurde am Rand gezogen. Wandern beide, wurde das Fenster verschoben.
+            // If one edge stays put, the border was dragged. If both travel, the window was moved.
             if (shown && top != bottom) Resplit(slot, applied.Count, f);
             else if (!shown || top) Insert(h, f);
         }
@@ -123,22 +127,22 @@ sealed class Manager : IDisposable
             s[slot + 1] = Math.Clamp((f.Bottom - work.Top) / (double)work.Height, s[slot] + min, s[slot + 2] - min);
     }
 
-    /// <summary>Reiht ein Fenster dort ein, wo es auf der aktuellen Seite losgelassen wurde.</summary>
+    /// <summary>Inserts a window where it was dropped on the current page.</summary>
     void Insert(IntPtr h, Rectangle f)
     {
         var others = PageOf(Active()).Where(x => x != h).ToList();
         int count = Math.Min(perPage, others.Count + 1);
-        // Maßgeblich ist die Titelzeile bzw. Mauszeiger, nicht die Fenstermitte
+        // The mouse pointer decides, not the centre of the window
         int y = Math.Clamp(Cursor.Position.Y, f.Top, f.Bottom);
         int slot = 0;
         while (slot < count - 1 && y >= Slot(slot, count).Bottom) slot++;
         order.Remove(h);
         order.Insert(slot < others.Count ? order.IndexOf(others[slot])
             : others.Count > 0 ? order.IndexOf(others[^1]) + 1 : order.Count, h);
-        Log(() => $"eingereiht {Title(h)} auf Platz {slot + 1}");
+        Log(() => $"placed {Title(h)} in slot {slot + 1}");
     }
 
-    // ---- Bedienung ----
+    // ---- User actions ----
 
     void Step(int dir)
     {
@@ -159,10 +163,10 @@ sealed class Manager : IDisposable
         Apply(a, true);
     }
 
-    /// <summary>Wechselt zwischen zwei und drei Fenstern pro Seite. Von dreien bleiben die oberen zwei stehen.</summary>
+    /// <summary>Switches between two and three windows per page. Of three, the upper two stay.</summary>
     void ToggleCount()
     {
-        // Der Knopf liegt an derselben Stelle wie der Multi-Knopf: zweiten Klick eines Doppelklicks verwerfen
+        // This button sits where the multi button was: ignore the second click of a double click
         if (Environment.TickCount64 - multiSince < SystemInformation.DoubleClickTime) return;
         var a = Active();
         if (a.Count == 0) return;
@@ -170,11 +174,44 @@ sealed class Manager : IDisposable
         start = perPage == 2 ? Math.Clamp(start, 0, Math.Max(0, a.Count - 2)) : PageStart(start);
         if (only == null)
             try { File.WriteAllText(settings, perPage.ToString()); }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { Log(() => "Einstellung nicht gespeichert: " + e.Message); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { Log(() => "setting not saved: " + e.Message); }
         Apply(a, true);
     }
 
-    // ---- Zustand ----
+    void ToggleOrderList()
+    {
+        long now = Environment.TickCount64;
+        if (now - listSince < SystemInformation.DoubleClickTime) return;
+        listSince = now;
+        if (orderList.Visible) { orderList.Dismiss(); return; }
+        var a = Active();
+        if (a.Count > 1) orderList.Open(ListItems(a), perPage, listAnchor, work, scale);
+    }
+
+    List<OrderList.Item> ListItems(List<IntPtr> a)
+    {
+        var vis = Visible(a);
+        return a.Select(h => new OrderList.Item(h, Title(h), vis.Contains(h))).ToList();
+    }
+
+    void Swap(IntPtr x, IntPtr y)
+    {
+        int i = order.IndexOf(x), j = order.IndexOf(y);
+        if (i < 0 || j < 0) return;
+        (order[i], order[j]) = (y, x);
+        Log(() => $"swapped {Title(x)} and {Title(y)}");
+        Apply(Active(), false);
+    }
+
+    void Move(IntPtr h, IntPtr target, bool behind)
+    {
+        if (h == target || !order.Contains(target) || !order.Remove(h)) return;
+        order.Insert(order.IndexOf(target) + (behind ? 1 : 0), h);
+        Log(() => $"moved {Title(h)} {(behind ? "behind" : "before")} {Title(target)}");
+        Apply(Active(), false);
+    }
+
+    // ---- State ----
 
     void Tick()
     {
@@ -191,7 +228,7 @@ sealed class Manager : IDisposable
         if (now < settleUntil) return;
         if (moving != 0)
         {
-            // Sicherheitsnetz, falls das Ende einer Bewegung nie gemeldet wird
+            // Safety net in case the end of a move is never reported
             bool down = GetAsyncKeyState(1) < 0 || GetAsyncKeyState(2) < 0;
             if (down) buttonUpSince = 0; else if (buttonUpSince == 0) buttonUpSince = now;
             if (IsWindow(moving) && (down || now - buttonUpSince < 3000)) return;
@@ -203,16 +240,16 @@ sealed class Manager : IDisposable
         var a = Active();
         if (a.Count == 0) { applied.Clear(); HideOverlays(); return; }
 
-        // Ein Programm im echten Vollbild (z. B. Video) in Ruhe lassen
+        // Leave a program in true full screen (e.g. a video) alone
         var fg = GetForegroundWindow();
         if (a.Any(h => (h == fg || applied.Contains(h)) && Outer(h).Contains(full) && !IsZoomed(h))) { HideOverlays(); return; }
 
-        // Taskleiste/Alt+Tab holt ein verdecktes Programm nach vorn
+        // Taskbar or Alt+Tab brings a covered program to the front
         if (fg != lastFg)
         {
             lastFg = fg;
             int i = a.IndexOf(fg);
-            if (i >= 0 && !Visible(a).Contains(fg)) { current = fg; start = PageStart(i); Log(() => "geholt " + Title(fg)); }
+            if (i >= 0 && !Visible(a).Contains(fg)) { current = fg; start = PageStart(i); Log(() => "fetched " + Title(fg)); }
         }
 
         if (now > quietUntil && applied.Count > 0 && appliedSingle == single)
@@ -222,7 +259,7 @@ sealed class Manager : IDisposable
             {
                 single = false;
                 start = PageStart(a.IndexOf(current));
-                Log(() => "multi (Wiederherstellen)");
+                Log(() => "multi (restored)");
             }
         }
 
@@ -246,7 +283,7 @@ sealed class Manager : IDisposable
         return false;
     }
 
-    /// <summary>Verschwindet das gezeigte Programm, rückt sein Nachbar aus der Reihenfolge nach.</summary>
+    /// <summary>When the program shown disappears, its neighbour in the order takes over.</summary>
     IntPtr Neighbour(List<IntPtr> a)
     {
         int i = order.IndexOf(current);
@@ -265,7 +302,7 @@ sealed class Manager : IDisposable
         if (found.Count == 0) { started = true; return; }
         if (!started)
         {
-            // Erster Start: was vorn liegt, behält seine Anordnung von oben nach unten
+            // First run: windows in front keep their arrangement from top to bottom
             order.AddRange(found.Take(perPage).OrderBy(h => Frame(h).Top));
             order.AddRange(found.Skip(perPage));
             single = IsZoomed(found[0]);
@@ -280,10 +317,10 @@ sealed class Manager : IDisposable
             start = PageStart(Active().IndexOf(current));
         }
         lastFg = GetForegroundWindow();
-        Log(() => "neu: " + string.Join(", ", found.Select(Title)));
+        Log(() => "new: " + string.Join(", ", found.Select(Title)));
     }
 
-    // ---- Darstellung ----
+    // ---- Layout ----
 
     void Apply(List<IntPtr> a, bool byClick)
     {
@@ -301,14 +338,14 @@ sealed class Manager : IDisposable
             }
             else
             {
-                if (IsZoomed(h)) ShowWindow(h, SW_SHOWNOACTIVATE); // wiederherstellen ohne Aktivieren
+                if (IsZoomed(h)) ShowWindow(h, SW_SHOWNOACTIVATE); // restore without activating
                 Fit(h, single ? work : Slot(i, vis.Count));
             }
         }
-        // Gezeigte nach vorn (Umweg über TOPMOST, weil Windows es sonst Hintergrundprogrammen verweigert), Rest nach hinten
+        // Raise the windows shown (via TOPMOST, Windows denies it to background programs otherwise), push the rest back
         foreach (var h in Enumerable.Reverse(vis))
         {
-            // Programme, die selbst "immer im Vordergrund" sind, behalten diese Eigenschaft
+            // Programs that are "always on top" themselves keep that property
             if (IsHungAppWindow(h) || (GetWindowLong(h, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0) continue;
             SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, OrderOnly);
             SetWindowPos(h, HWND_NOTOPMOST, 0, 0, 0, 0, OrderOnly);
@@ -316,7 +353,7 @@ sealed class Manager : IDisposable
         foreach (var h in a.Where(x => !vis.Contains(x) && !IsHungAppWindow(x)))
             SetWindowPos(h, HWND_BOTTOM, 0, 0, 0, 0, OrderOnly);
 
-        // Tastatureingaben dürfen nie in einem verdeckten Programm landen
+        // Keyboard input must never end up in a covered program
         if (vis.Count > 0 && ((a.Contains(fgBefore) && !vis.Contains(fgBefore)) || (byClick && single)))
             SetForegroundWindow(vis.Contains(current) ? current : vis[0]);
         lastFg = GetForegroundWindow();
@@ -326,12 +363,12 @@ sealed class Manager : IDisposable
         appliedWork = work;
         if (single) lastIndex = a.IndexOf(current);
         PlaceOverlays(a);
-        Log(() => $"{(single ? "SINGLE" : "MULTI")} ab {start + 1}, {perPage} pro Seite, zeigt [{string.Join(", ", vis.Select(Title))}] von [{string.Join(", ", a.Select(Title))}]");
+        Log(() => $"{(single ? "SINGLE" : "MULTI")} from {start + 1}, {perPage} per page, shows [{string.Join(", ", vis.Select(Title))}] of [{string.Join(", ", a.Select(Title))}]");
     }
 
     static void Fit(IntPtr h, Rectangle slot)
     {
-        // Zweimal, weil sich der unsichtbare Rand nach dem ersten Setzen ändern kann
+        // Twice, because the invisible border can change after the first placement
         for (int k = 0; k < 2; k++)
         {
             var o = Outer(h); var f = Frame(h);
@@ -347,20 +384,26 @@ sealed class Manager : IDisposable
         bool nav = a.Count > (single ? 1 : perPage);
         left.Place(nav, new Rectangle(work.Left + gap, y, w, h));
         right.Place(nav, new Rectangle(work.Right - gap - w, y, w, h));
-        // Direkt unter dem linken Pfeil
+        // Below the left arrow
         var below = new Rectangle(work.Left + gap, y + h + gap, w, w);
         multiButton.SetBars(perPage);
         multiButton.Place(single, below);
         countButton.SetBars(5 - perPage);
         countButton.Place(!single && a.Count > 2, below);
+        below.Offset(0, w + gap);
+        orderButton.Place(!single && a.Count > 1, below);
+        listAnchor = new Point(below.Right + gap, below.Top);
+        if (!orderList.Visible) return;
+        if (single || a.Count < 2) orderList.Dismiss(); else orderList.SetItems(ListItems(a), perPage);
     }
 
     void HideOverlays()
     {
-        foreach (var o in new[] { left, right, multiButton, countButton }) o.Place(false, default);
+        foreach (var o in new[] { left, right, multiButton, countButton, orderButton }) o.Place(false, default);
+        orderList.Dismiss();
     }
 
-    // ---- Hilfen ----
+    // ---- Helpers ----
 
     List<IntPtr> Active() => order.Where(Usable).ToList();
     int PageStart(int i) => i / perPage * perPage;
@@ -377,7 +420,7 @@ sealed class Manager : IDisposable
     static bool CanMaximize(IntPtr h) => (GetWindowLong(h, GWL_STYLE) & WS_MAXIMIZEBOX) != 0;
     bool OnMonitor(IntPtr h) => MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) == monitor;
 
-    /// <summary>Nur normale, in der Größe änderbare Programmfenster, keine Dialoge oder Overlays.</summary>
+    /// <summary>Regular, resizable program windows only, no dialogs or overlays.</summary>
     bool Eligible(IntPtr h)
     {
         int style = GetWindowLong(h, GWL_STYLE), ex = GetWindowLong(h, GWL_EXSTYLE);

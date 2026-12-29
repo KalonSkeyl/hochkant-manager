@@ -3,9 +3,9 @@ using System.Drawing.Imaging;
 
 namespace Hochkant;
 
-enum Glyph { Left, Right, Multi }
+enum Glyph { Left, Right, Multi, Order }
 
-/// <summary>Halbtransparenter Knopf, der über den Programmen schwebt und nie den Fokus nimmt.</summary>
+/// <summary>Translucent button floating above the programs that never takes the focus.</summary>
 sealed class Overlay : Form
 {
     const int WM_MOUSEACTIVATE = 0x21, MA_NOACTIVATE = 3;
@@ -27,7 +27,7 @@ sealed class Overlay : Form
         _ = Handle;
     }
 
-    /// <summary>Anzahl Balken im Multi-Symbol: so viele Fenster zeigt die Ansicht nach dem Klick.</summary>
+    /// <summary>Bars in the multi glyph: the number of windows shown after the click.</summary>
     public void SetBars(int n) { if (bars != n) { bars = n; Render(); } }
 
     protected override bool ShowWithoutActivation => true;
@@ -71,31 +71,7 @@ sealed class Overlay : Form
         if (!shown || target.Width < 1) return;
         int w = target.Width, h = target.Height;
         using var bmp = new Bitmap(w, h, PixelFormat.Format32bppPArgb);
-        using (var g = Graphics.FromImage(bmp))
-        {
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            using var path = Rounded(new RectangleF(.5f, .5f, w - 1.5f, h - 1.5f), Math.Min(w, h) * .28f);
-            using var back = new SolidBrush(Color.FromArgb(hover ? 205 : 85, 25, 25, 30));
-            using var edge = new Pen(Color.FromArgb(hover ? 130 : 60, 255, 255, 255), 1);
-            g.FillPath(back, path);
-            g.DrawPath(edge, path);
-            using var pen = new Pen(Color.FromArgb(hover ? 255 : 170, 255, 255, 255), Math.Max(2f, w * .08f))
-            { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round };
-            float cx = w / 2f, cy = h / 2f;
-            if (glyph == Glyph.Multi)
-            {
-                pen.Width = Math.Max(1.5f, h * .05f);
-                float bw = h * .54f, bh = h * .1f;
-                if (bars == 2) bh = h * .2f;
-                float step = bars == 2 ? h * .36f : h * .24f;
-                for (int i = 0; i < bars; i++) g.DrawRectangle(pen, cx - bw / 2, cy + (i - (bars - 1) / 2f) * step - bh / 2, bw, bh);
-            }
-            else
-            {
-                float d = (glyph == Glyph.Left ? -1 : 1) * w * .13f, a = w * .28f;
-                g.DrawLines(pen, new[] { new PointF(cx - d, cy - a), new PointF(cx + d, cy), new PointF(cx - d, cy + a) });
-            }
-        }
+        using (var g = Graphics.FromImage(bmp)) Draw(g, w, h, glyph, bars, hover);
         IntPtr screen = Native.GetDC(0), mem = Native.CreateCompatibleDC(screen);
         IntPtr hb = bmp.GetHbitmap(Color.FromArgb(0)), old = Native.SelectObject(mem, hb);
         var pos = target.Location; var size = target.Size; var zero = Point.Empty;
@@ -107,7 +83,45 @@ sealed class Overlay : Form
         Native.ReleaseDC(0, screen);
     }
 
-    static GraphicsPath Rounded(RectangleF r, float rad)
+    public static void Draw(Graphics g, int w, int h, Glyph glyph, int bars, bool hover)
+    {
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        using var path = Rounded(new RectangleF(.5f, .5f, w - 1.5f, h - 1.5f), Math.Min(w, h) * .28f);
+        using var back = new SolidBrush(Color.FromArgb(hover ? 205 : 85, 25, 25, 30));
+        using var edge = new Pen(Color.FromArgb(hover ? 130 : 60, 255, 255, 255), 1);
+        g.FillPath(back, path);
+        g.DrawPath(edge, path);
+        using var pen = new Pen(Color.FromArgb(hover ? 255 : 170, 255, 255, 255), Math.Max(2f, w * .08f))
+        { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round };
+        float cx = w / 2f, cy = h / 2f;
+        if (glyph == Glyph.Multi)
+        {
+            pen.Width = Math.Max(1.5f, h * .05f);
+            float bw = h * .54f, bh = h * .1f;
+            if (bars == 2) bh = h * .2f;
+            float step = bars == 2 ? h * .36f : h * .24f;
+            for (int i = 0; i < bars; i++) g.DrawRectangle(pen, cx - bw / 2, cy + (i - (bars - 1) / 2f) * step - bh / 2, bw, bh);
+        }
+        else if (glyph == Glyph.Order)
+        {
+            // One arrow up, one down
+            pen.Width = Math.Max(1.5f, h * .06f);
+            float len = h * .25f, head = h * .12f;
+            foreach (int dir in new[] { -1, 1 })
+            {
+                float x = cx + dir * w * .15f, tip = cy + dir * len;
+                g.DrawLine(pen, x, cy - dir * len, x, tip);
+                g.DrawLines(pen, new[] { new PointF(x - head, tip - dir * head), new PointF(x, tip), new PointF(x + head, tip - dir * head) });
+            }
+        }
+        else
+        {
+            float d = (glyph == Glyph.Left ? -1 : 1) * w * .13f, a = w * .28f;
+            g.DrawLines(pen, new[] { new PointF(cx - d, cy - a), new PointF(cx + d, cy), new PointF(cx - d, cy + a) });
+        }
+    }
+
+    public static GraphicsPath Rounded(RectangleF r, float rad)
     {
         float d = rad * 2; var p = new GraphicsPath();
         p.AddArc(r.X, r.Y, d, d, 180, 90);

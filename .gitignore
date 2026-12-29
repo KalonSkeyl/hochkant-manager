@@ -2,8 +2,8 @@ bin/
 obj/
 build/
 .vs/
-fenster-pro-seite.txt
-# Zwischenstände des Icons
+windows-per-page.txt
+# Icon drafts
 icon/png/
 icon/ansicht.*
 icon/concept*

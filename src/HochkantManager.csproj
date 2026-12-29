@@ -8,16 +8,16 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>HochkantManager</AssemblyName>
     <RootNamespace>Hochkant</RootNamespace>
-    <!-- Keine Debug-Infos im Release, sie enthielten lokale Pfade -->
+    <!-- No debug info in releases, it would contain local paths -->
     <DebugType Condition="'$(Configuration)' == 'Release'">none</DebugType>
-    <Version>1.0.0</Version>
+    <Version>1.1.0</Version>
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
     <Product>Hochkant-Manager</Product>
     <AssemblyTitle>Hochkant-Manager</AssemblyTitle>
-    <Description>Fenster-Manager für hochkant gestellte Bildschirme</Description>
+    <Description>Window manager for portrait monitors</Description>
     <Authors>Kalón Skeyl</Authors>
     <Copyright>Copyright (c) 2026 Kalón Skeyl</Copyright>
-    <SatelliteResourceLanguages>de</SatelliteResourceLanguages>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
     <ApplicationIcon>..\icon\hochkant.ico</ApplicationIcon>
   </PropertyGroup>
   <ItemGroup>
